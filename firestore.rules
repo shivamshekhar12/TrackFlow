@@ -1,0 +1,472 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (TrackFlow Personal Work & Progress Tracker)
+// ===============================================================
+//
+// All client-accessible data is strictly owner-only inside per-user
+// subcollections under /users/{uid}. The parent /users/{uid} document
+// itself is denied by default because it is not required by the app.
+//
+// Note on Cloud Functions: Server-side scheduled reminder jobs use
+// the Firebase Admin SDK for collectionGroup('tasks' | 'vaultItems')
+// queries, which bypass Security Rules by design.
+//
+// 1. Collection: users/{uid}/tasks/{taskId}
+//    Required fields:
+//      - id: string (1..128 chars, must equal taskId, immutable)
+//      - title: string (1..500 chars)
+//      - horizon: string enum ('inbox'|'daily'|'weekly'|'monthly'|'half-yearly'|'yearly')
+//      - periodKey: string (1..32 chars)
+//      - completed: bool
+//      - priority: string enum ('low'|'medium'|'high')
+//      - recurring: string enum ('none'|'daily'|'weekly'|'monthly')
+//      - subtasks: list (max 100 items; maps {id, title, completed} - first/last validated)
+//      - createdAt: string (ISO-8601 format, 10..64 chars, immutable)
+//      - updatedAt: string (ISO-8601 format, 10..64 chars)
+//    Optional fields (absent or null or valid value):
+//      - notes: string (<= 5000 chars) | null
+//      - completedAt: string (ISO-8601 format) | null
+//      - dueDate: string (ISO-8601 format) | null
+//      - reminderAt: string (ISO-8601 format) | null
+//      - reminderLeadMinutes: number (0..525600) | null
+//      - reminderFired: bool | null
+//      - recurringSourceId: string (<= 128 chars) | null
+//      - parentGoalId: string (<= 128 chars) | null
+//      - deleted: bool | null (soft-delete tombstone)
+//
+// 2. Collection: users/{uid}/vaultItems/{itemId}
+//    Required fields:
+//      - id: string (1..128 chars, must equal itemId, immutable)
+//      - title: string (1..500 chars)
+//      - url: string (1..2000 chars, http:// or https://)
+//      - category: string enum ('youtube-video'|'youtube-playlist'|'hackathon'|'event'|'website'|'article'|'other')
+//      - status: string enum ('saved'|'in-progress'|'done')
+//      - tags: list (max 30 items; strings 1..64 chars - first/last validated)
+//      - createdAt: string (ISO-8601 format, 10..64 chars, immutable)
+//      - updatedAt: string (ISO-8601 format, 10..64 chars)
+//    Optional fields (absent or null or valid value):
+//      - notes: string (<= 5000 chars) | null
+//      - thumbnailUrl: string (<= 2000 chars, http:// or https://) | null
+//      - eventDate: string (ISO-8601 format) | null
+//      - reminderAt: string (ISO-8601 format) | null
+//      - reminderLeadMinutes: number (0..525600) | null
+//      - reminderFired: bool | null
+//      - deleted: bool | null (soft-delete tombstone)
+//
+// 3. Collection: users/{uid}/dailyReflections/{dateKey}
+//    Document ID: YYYY-MM-DD (10 chars)
+//    Required fields:
+//      - dateKey: string (10 chars YYYY-MM-DD, must equal dateKey path param, immutable)
+//      - note: string (0..2000 chars)
+//      - updatedAt: string (ISO-8601 format, 10..64 chars)
+//    Optional fields:
+//      - mood: string enum ('great'|'good'|'okay'|'tough') | null
+//
+// 4. Document: users/{uid}/meta/settings
+//    Strictly allowed fields (partial/merged writes validated per-field):
+//      - key: 'app-settings'
+//      - theme: 'system' | 'light' | 'dark'
+//      - notificationsEnabled: bool
+//      - soundEnabled: bool
+//      - defaultReminderLeadMinutes: number (0..525600)
+//      - autoRolloverDaily: bool
+//      - voiceMode: 'free' | 'gemini'
+//      - voiceLanguage: string (1..32 chars)
+//      - geminiModel: string (1..100 chars)
+//      - cloudSyncEnabled: bool
+//      - pushEnabled: bool
+//      - whatsappEnabled: bool
+//      - whatsappProvider: string enum ('callmebot'|'webhook') | null
+//      - whatsappPhone: string (<= 32 chars) | null
+//      - whatsappApiKey: string (<= 512 chars) | null
+//      - whatsappWebhookUrl: string (10..2000 chars, public https:// only, or '') | null
+//      - timeZone: string (<= 64 chars) | null
+//      - updatedAt: string (ISO-8601 format) | null
+//    Explicitly FORBIDDEN:
+//      - geminiApiKey (must remain client-only secret)
+//
+// 5. Collection: users/{uid}/devices/{deviceId}
+//    Required fields:
+//      - token: string (10..4096 chars)
+//      - platform: string enum ('android'|'ios'|'desktop')
+//      - updatedAt: string (ISO-8601 format, 10..64 chars)
+//    Optional fields:
+//      - userAgent: string (<= 500 chars) | null
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidId(val) {
+      return isValidString(val, 1, 128);
+    }
+
+    function isValidNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidNullableBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+
+    function isValidNullableNonNegativeNumber(data, field, maxVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is number && data[field] >= 0 && data[field] <= maxVal);
+    }
+
+    // Validates ISO-8601 format (YYYY-MM-DD, datetime-local, or full timestamp).
+    // NOTE: Regex checks format only, not logical calendar validity.
+    function isValidIsoString(val) {
+      return val is string &&
+             val.size() >= 10 &&
+             val.size() <= 64 &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,9})?)?(Z|[+-]\\d{2}:?\\d{2})?)?$');
+    }
+
+    function isValidNullableIsoString(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidIsoString(data[field]);
+    }
+
+    function isValidDateKey(val) {
+      return val is string &&
+             val.size() == 10 &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // Restricts URLs to http:// or https:// (case-insensitive) to block javascript:/data: payloads
+    // while allowing mobile auto-capitalized schemes such as Https://.
+    function isValidUrl(val) {
+      return val is string &&
+             val.size() >= 1 &&
+             val.size() <= 2000 &&
+             val.matches('^(?i)https?://.+');
+    }
+
+    // Restricts webhook URLs to public HTTPS endpoints only (blocks cleartext HTTP and SSRF targets).
+    function isValidWebhookUrl(val) {
+      return val is string &&
+             val.size() >= 10 &&
+             val.size() <= 2000 &&
+             val.matches('^(?i)https://[a-z0-9.-]+\\.[a-z]{2,}(:[0-9]{1,5})?(/.*)?$') &&
+             !val.matches('^(?i)https://(localhost|127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|.*\\.(local|internal|localhost)(:|/|$)).*');
+    }
+
+    function isValidNullableUrl(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidUrl(data[field]);
+    }
+
+    // Validates a Subtask object shape.
+    function isValidSubtask(st) {
+      return st is map &&
+             st.keys().hasAll(['id', 'title', 'completed']) &&
+             st.keys().hasOnly(['id', 'title', 'completed']) &&
+             isValidId(st.id) &&
+             isValidString(st.title, 0, 500) &&
+             st.completed is bool;
+    }
+
+    // Note: Firestore Rules CEL does not support loops over arbitrary lists.
+    // We enforce the 100-item bound and validate the first and last items.
+    function isValidSubtasksList(subtasks) {
+      return subtasks is list &&
+             subtasks.size() <= 100 &&
+             (subtasks.size() == 0 ||
+              (isValidSubtask(subtasks[0]) &&
+               isValidSubtask(subtasks[subtasks.size() - 1])));
+    }
+
+    // Enforces 30-item bound and validates first and last tag strings.
+    function isValidTagsList(tags) {
+      return tags is list &&
+             tags.size() <= 30 &&
+             (tags.size() == 0 ||
+              (isValidString(tags[0], 1, 64) &&
+               isValidString(tags[tags.size() - 1], 1, 64)));
+    }
+
+    // ===============================================================
+    // Domain Validators (called on both create and update)
+    // ===============================================================
+
+    function isValidTask(data, taskId) {
+      let allowedKeys = [
+        'id',
+        'title',
+        'horizon',
+        'periodKey',
+        'completed',
+        'priority',
+        'recurring',
+        'subtasks',
+        'createdAt',
+        'updatedAt',
+        'notes',
+        'completedAt',
+        'dueDate',
+        'reminderAt',
+        'reminderLeadMinutes',
+        'reminderFired',
+        'recurringSourceId',
+        'parentGoalId',
+        'deleted'
+      ];
+      let requiredKeys = [
+        'id',
+        'title',
+        'horizon',
+        'periodKey',
+        'completed',
+        'priority',
+        'recurring',
+        'subtasks',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             data.id is string &&
+             data.id == taskId &&
+             isValidId(data.id) &&
+             isValidString(data.title, 1, 500) &&
+             data.horizon in ['inbox', 'daily', 'weekly', 'monthly', 'half-yearly', 'yearly'] &&
+             isValidString(data.periodKey, 1, 32) &&
+             data.completed is bool &&
+             data.priority in ['low', 'medium', 'high'] &&
+             data.recurring in ['none', 'daily', 'weekly', 'monthly'] &&
+             isValidSubtasksList(data.subtasks) &&
+             isValidIsoString(data.createdAt) &&
+             isValidIsoString(data.updatedAt) &&
+             isValidNullableString(data, 'notes', 5000) &&
+             isValidNullableIsoString(data, 'completedAt') &&
+             isValidNullableIsoString(data, 'dueDate') &&
+             isValidNullableIsoString(data, 'reminderAt') &&
+             isValidNullableNonNegativeNumber(data, 'reminderLeadMinutes', 525600) &&
+             isValidNullableBool(data, 'reminderFired') &&
+             isValidNullableString(data, 'recurringSourceId', 128) &&
+             isValidNullableString(data, 'parentGoalId', 128) &&
+             isValidNullableBool(data, 'deleted');
+    }
+
+    function isValidVaultItem(data, itemId) {
+      let allowedKeys = [
+        'id',
+        'title',
+        'url',
+        'category',
+        'status',
+        'tags',
+        'createdAt',
+        'updatedAt',
+        'notes',
+        'thumbnailUrl',
+        'eventDate',
+        'reminderAt',
+        'reminderLeadMinutes',
+        'reminderFired',
+        'deleted'
+      ];
+      let requiredKeys = [
+        'id',
+        'title',
+        'url',
+        'category',
+        'status',
+        'tags',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             data.id is string &&
+             data.id == itemId &&
+             isValidId(data.id) &&
+             isValidString(data.title, 1, 500) &&
+             isValidUrl(data.url) &&
+             data.category in [
+               'youtube-video',
+               'youtube-playlist',
+               'hackathon',
+               'event',
+               'website',
+               'article',
+               'other'
+             ] &&
+             data.status in ['saved', 'in-progress', 'done'] &&
+             isValidTagsList(data.tags) &&
+             isValidIsoString(data.createdAt) &&
+             isValidIsoString(data.updatedAt) &&
+             isValidNullableString(data, 'notes', 5000) &&
+             isValidNullableUrl(data, 'thumbnailUrl') &&
+             isValidNullableIsoString(data, 'eventDate') &&
+             isValidNullableIsoString(data, 'reminderAt') &&
+             isValidNullableNonNegativeNumber(data, 'reminderLeadMinutes', 525600) &&
+             isValidNullableBool(data, 'reminderFired') &&
+             isValidNullableBool(data, 'deleted');
+    }
+
+    function isValidDailyReflection(data, dateKey) {
+      let allowedKeys = ['dateKey', 'note', 'mood', 'updatedAt'];
+      let requiredKeys = ['dateKey', 'note', 'updatedAt'];
+      return isValidDateKey(dateKey) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             data.dateKey is string &&
+             data.dateKey == dateKey &&
+             isValidDateKey(data.dateKey) &&
+             isValidString(data.note, 0, 2000) &&
+             isValidIsoString(data.updatedAt) &&
+             (!('mood' in data) ||
+              data.mood == null ||
+              data.mood in ['great', 'good', 'okay', 'tough']);
+    }
+
+    function isValidSettings(data) {
+      let allowedKeys = [
+        'theme',
+        'notificationsEnabled',
+        'soundEnabled',
+        'defaultReminderLeadMinutes',
+        'autoRolloverDaily',
+        'voiceMode',
+        'voiceLanguage',
+        'geminiModel',
+        'cloudSyncEnabled',
+        'pushEnabled',
+        'whatsappEnabled',
+        'whatsappProvider',
+        'whatsappPhone',
+        'whatsappApiKey',
+        'whatsappWebhookUrl',
+        'timeZone',
+        'updatedAt',
+        'key'
+      ];
+      return !('geminiApiKey' in data) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             (!('key' in data) || data.key == 'app-settings') &&
+             (!('theme' in data) || data.theme in ['system', 'light', 'dark']) &&
+             isValidNullableBool(data, 'notificationsEnabled') &&
+             isValidNullableBool(data, 'soundEnabled') &&
+             isValidNullableNonNegativeNumber(data, 'defaultReminderLeadMinutes', 525600) &&
+             isValidNullableBool(data, 'autoRolloverDaily') &&
+             (!('voiceMode' in data) || data.voiceMode in ['free', 'gemini']) &&
+             (!('voiceLanguage' in data) || isValidString(data.voiceLanguage, 1, 32)) &&
+             (!('geminiModel' in data) || isValidString(data.geminiModel, 1, 100)) &&
+             isValidNullableBool(data, 'cloudSyncEnabled') &&
+             isValidNullableBool(data, 'pushEnabled') &&
+             isValidNullableBool(data, 'whatsappEnabled') &&
+             (!('whatsappProvider' in data) ||
+              data.whatsappProvider == null ||
+              data.whatsappProvider in ['callmebot', 'webhook']) &&
+             isValidNullableString(data, 'whatsappPhone', 32) &&
+             isValidNullableString(data, 'whatsappApiKey', 512) &&
+             (!('whatsappWebhookUrl' in data) ||
+              data.whatsappWebhookUrl == null ||
+              data.whatsappWebhookUrl == '' ||
+              isValidWebhookUrl(data.whatsappWebhookUrl)) &&
+             isValidNullableString(data, 'timeZone', 64) &&
+             isValidNullableIsoString(data, 'updatedAt');
+    }
+
+    function isValidDevice(data, deviceId) {
+      let allowedKeys = ['token', 'platform', 'updatedAt', 'userAgent'];
+      let requiredKeys = ['token', 'platform', 'updatedAt'];
+      return isValidString(deviceId, 1, 256) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             hasRequiredFields(data, requiredKeys) &&
+             isValidString(data.token, 10, 4096) &&
+             data.platform in ['android', 'ios', 'desktop'] &&
+             isValidIsoString(data.updatedAt) &&
+             isValidNullableString(data, 'userAgent', 500);
+    }
+
+    // ===============================================================
+    // Collection Rules (strictly owner-only)
+    // ===============================================================
+
+    match /users/{uid}/tasks/{taskId} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidTask(request.resource.data, taskId);
+      allow update: if isOwner(uid) &&
+                       isValidTask(request.resource.data, taskId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if isOwner(uid);
+    }
+
+    match /users/{uid}/vaultItems/{itemId} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidVaultItem(request.resource.data, itemId);
+      allow update: if isOwner(uid) &&
+                       isValidVaultItem(request.resource.data, itemId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if isOwner(uid);
+    }
+
+    match /users/{uid}/dailyReflections/{dateKey} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidDailyReflection(request.resource.data, dateKey);
+      allow update: if isOwner(uid) &&
+                       isValidDailyReflection(request.resource.data, dateKey) &&
+                       areImmutableFieldsUnchanged(['dateKey']);
+      allow delete: if isOwner(uid);
+    }
+
+    match /users/{uid}/meta/settings {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidSettings(request.resource.data);
+      allow update: if isOwner(uid) && isValidSettings(request.resource.data);
+      allow delete: if isOwner(uid);
+    }
+
+    match /users/{uid}/devices/{deviceId} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidDevice(request.resource.data, deviceId);
+      allow update: if isOwner(uid) && isValidDevice(request.resource.data, deviceId);
+      allow delete: if isOwner(uid);
+    }
+
+    // ===============================================================
+    // Default Deny All Other Paths
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
